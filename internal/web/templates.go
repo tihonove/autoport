@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/tihonove/autoport/internal/fwd"
+	"github.com/tihonove/autoport/internal/presets"
 	"github.com/tihonove/autoport/internal/sshconf"
 )
 
@@ -19,6 +20,10 @@ type pageData struct {
 	HasLast   bool
 	AuthURLs  map[string]string
 	SSHConfig string
+
+	Presets     []presets.Preset // на /fix — только подходящие к адресу
+	PresetsErr  string
+	PresetsPath string
 
 	// только для /fix
 	Back     string
@@ -112,6 +117,8 @@ var tmpl = template.Must(template.New("").Funcs(funcs).Parse(`
   .auth button:hover { border-color: #fff; }
   dl { display: grid; grid-template-columns: max-content 1fr; gap: .3rem 1rem; }
   dt { color: #888; }
+  .presets { display: flex; flex-direction: column; gap: .5rem; align-items: start; }
+  .presets .what { color: #888; font-size: .85rem; margin-left: .5rem; }
   dd { margin: 0; font-family: ui-monospace, monospace; word-break: break-all; }
 </style>
 {{end}}
@@ -125,6 +132,7 @@ var tmpl = template.Must(template.New("").Funcs(funcs).Parse(`
 {{end}}
 
 {{define "banners"}}
+  {{with .PresetsErr}}<div class="flash">Шаблоны не прочитались: {{.}}</div>{{end}}
   {{with .Flash}}<div class="flash">{{.}}</div>{{end}}
   {{with .OK}}<div class="ok">{{.}}</div>{{end}}
   {{if not .Hosts}}
@@ -188,6 +196,24 @@ var tmpl = template.Must(template.New("").Funcs(funcs).Parse(`
     <button class="primary">Пробросить</button>
   </div>
 </form>
+
+{{if .Presets}}
+<h2>Шаблоны</h2>
+<form method="post" action="/api/forward">
+  <input type="hidden" name="csrf" value="{{.CSRF}}">
+  <div class="row" style="margin-bottom:.8rem">
+    <label>хост, если шаблон его не закрепил{{template "hostpicker" .}}</label>
+  </div>
+  <div class="presets">
+    {{range .Presets}}{{template "presetbutton" .}}{{end}}
+  </div>
+</form>
+{{end}}
+<p class="sub" style="margin-top:2rem">Шаблоны лежат в <code>{{.PresetsPath}}</code>.</p>
+{{end}}
+
+{{define "presetbutton"}}
+  <div><button name="preset" value="{{.Name}}">{{.Name}}</button><span class="what">{{range $i, $p := .Ports}}{{if $i}} + {{end}}{{$p}}{{end}}{{with .Host}} на {{.}}{{end}}, {{.TTLWord}}</span></div>
 {{end}}
 
 {{define "fix"}}
@@ -209,9 +235,10 @@ var tmpl = template.Must(template.New("").Funcs(funcs).Parse(`
 </dl>
 
 <h2>{{if .Restore}}Восстановить{{else}}Пробросить{{end}} {{.FixPort}} на</h2>
-<form method="post" action="/api/forward">
+<form id="fix" method="post" action="/api/forward">
   <input type="hidden" name="csrf" value="{{.CSRF}}">
   <input type="hidden" name="back" value="{{.Back}}">
+  <input type="hidden" name="pageHost" value="{{.FixHost}}">
   <input type="hidden" name="localPort" value="{{.FixPort}}">
   <div class="row">
     <label>хост{{template "hostpicker" .}}</label>
@@ -224,6 +251,16 @@ var tmpl = template.Must(template.New("").Funcs(funcs).Parse(`
     <button class="primary"{{if .HasLast}} autofocus{{end}}>{{if .Restore}}Восстановить{{else}}Пробросить{{end}} и вернуться</button>
   </div>
 </form>
+
+{{if .Presets}}
+<h2>Или шаблоном</h2>
+<p class="sub">Поднимет весь набор разом, на хост из формы выше, если шаблон не закрепил свой.</p>
+<div class="presets">
+  {{range .Presets}}
+  <div><button form="fix" name="preset" value="{{.Name}}">{{.Name}}</button><span class="what">{{range $i, $p := .Ports}}{{if $i}} + {{end}}{{$p}}{{end}}{{with .Host}} на {{.}}{{end}}, {{.TTLWord}}</span></div>
+  {{end}}
+</div>
+{{end}}
 
 <p style="margin-top:2rem"><a href="/">Что уже проброшено</a></p>
 {{end}}

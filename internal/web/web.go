@@ -16,23 +16,30 @@ import (
 
 	"github.com/tihonove/autoport/internal/fwd"
 	"github.com/tihonove/autoport/internal/prefs"
+	"github.com/tihonove/autoport/internal/presets"
 	"github.com/tihonove/autoport/internal/sshconf"
 )
 
 type Server struct {
-	mgr        *fwd.Manager
-	sshConfig  string
-	last       *prefs.Last
-	csrf       string
-	maxPortTTL time.Duration
+	mgr         *fwd.Manager
+	sshConfig   string
+	presetsPath string
+	last        *prefs.Last
+	csrf        string
 }
 
-func New(mgr *fwd.Manager, sshConfig string, last *prefs.Last) *Server {
+func New(mgr *fwd.Manager, sshConfig, presetsPath string, last *prefs.Last) *Server {
 	b := make([]byte, 16)
 	if _, err := rand.Read(b); err != nil {
 		panic(err)
 	}
-	return &Server{mgr: mgr, sshConfig: sshConfig, last: last, csrf: hex.EncodeToString(b)}
+	return &Server{
+		mgr:         mgr,
+		sshConfig:   sshConfig,
+		presetsPath: presetsPath,
+		last:        last,
+		csrf:        hex.EncodeToString(b),
+	}
 }
 
 func (s *Server) Routes() *http.ServeMux {
@@ -55,18 +62,33 @@ func (s *Server) hosts() []sshconf.Host {
 	return hosts
 }
 
+// presets читает шаблоны на каждый запрос, как и ssh-конфиг. Битый файл не
+// роняет страницу: шаблонов просто нет, а ошибка показывается плашкой.
+func (s *Server) presets() ([]presets.Preset, string) {
+	list, err := presets.Load(s.presetsPath)
+	if err != nil {
+		log.Printf("шаблоны не прочитались: %v", err)
+		return nil, err.Error()
+	}
+	return list, ""
+}
+
 func (s *Server) base(r *http.Request) pageData {
 	hosts := s.hosts()
 	opts := hostOptions(hosts, s.last.Host())
+	list, perr := s.presets()
 	return pageData{
-		CSRF:      s.csrf,
-		Flash:     r.URL.Query().Get("err"),
-		OK:        r.URL.Query().Get("ok"),
-		Hosts:     hosts,
-		Options:   opts,
-		HasLast:   len(opts) > 0 && opts[0].Last,
-		AuthURLs:  s.mgr.AuthURLs(),
-		SSHConfig: s.sshConfig,
+		Presets:     list,
+		PresetsErr:  perr,
+		PresetsPath: s.presetsPath,
+		CSRF:        s.csrf,
+		Flash:       r.URL.Query().Get("err"),
+		OK:          r.URL.Query().Get("ok"),
+		Hosts:       hosts,
+		Options:     opts,
+		HasLast:     len(opts) > 0 && opts[0].Last,
+		AuthURLs:    s.mgr.AuthURLs(),
+		SSHConfig:   s.sshConfig,
 	}
 }
 
@@ -150,6 +172,15 @@ func (s *Server) handleFix(w http.ResponseWriter, r *http.Request) {
 	data.FixRemotePort = data.FixPort
 	data.FixTTL = 3600
 
+	// На странице выбора — только шаблоны, которые поднимут и этот порт.
+	var matched []presets.Preset
+	for _, p := range data.Presets {
+		if p.Matches(strings.ToLower(data.FixHost), data.FixPort) {
+			matched = append(matched, p)
+		}
+	}
+	data.Presets = matched
+
 	if data.FixPort <= 0 || data.FixPort > 65535 {
 		data.Flash = "не понял, какой порт пробрасывать — открой смотрелку и заведи вручную"
 	} else if f, ok := s.mgr.Broken(data.FixPort); ok && sshconf.Known(data.Hosts, f.Host) {
@@ -175,6 +206,10 @@ func (s *Server) handleCreate(w http.ResponseWriter, r *http.Request) {
 	}
 
 	back := safeBack(r.FormValue("back"))
+	if name := r.FormValue("preset"); name != "" {
+		s.createPreset(w, r, name, back)
+		return
+	}
 	// При ошибке возвращаем на ту же страницу, откуда пришли: если это была
 	// /fix, там сохранится контекст и можно повторить, подтвердив сессию.
 	fail := func(msg string) {
@@ -182,6 +217,7 @@ func (s *Server) handleCreate(w http.ResponseWriter, r *http.Request) {
 		if back != "" {
 			to = "/fix?err=" + url.QueryEscape(msg) +
 				"&back=" + url.QueryEscape(back) +
+				"&host=" + url.QueryEscape(r.FormValue("pageHost")) +
 				"&port=" + url.QueryEscape(r.FormValue("localPort"))
 		}
 		http.Redirect(w, r, to, http.StatusSeeOther)
@@ -229,6 +265,72 @@ func (s *Server) handleCreate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	http.Redirect(w, r, "/", http.StatusSeeOther)
+}
+
+// createPreset поднимает весь набор портов шаблона. Либо всё, либо ничего:
+// половина набора бесполезна, а висящий кусок потом мешает повторить.
+func (s *Server) createPreset(w http.ResponseWriter, r *http.Request, name, back string) {
+	fail := func(msg string) {
+		to := "/?err=" + url.QueryEscape(msg)
+		if back != "" {
+			to = "/fix?err=" + url.QueryEscape(msg) +
+				"&back=" + url.QueryEscape(back) +
+				"&host=" + url.QueryEscape(r.FormValue("pageHost")) +
+				"&port=" + url.QueryEscape(r.FormValue("localPort"))
+		}
+		http.Redirect(w, r, to, http.StatusSeeOther)
+	}
+
+	list, perr := s.presets()
+	if perr != "" {
+		fail(perr)
+		return
+	}
+	p, ok := presets.Find(list, name)
+	if !ok {
+		fail("нет такого шаблона: " + name)
+		return
+	}
+
+	host := p.Host
+	if host == "" {
+		host = r.FormValue("host")
+	}
+	if !sshconf.Known(s.hosts(), host) {
+		fail("неизвестный хост: " + host)
+		return
+	}
+
+	// Порт, уже проброшенный на тот же хост, не трогаем: шаблон нажали
+	// повторно или часть набора подняли руками — это не ошибка.
+	busy := map[int]fwd.Forward{}
+	for _, f := range s.mgr.List() {
+		if !f.Down {
+			busy[f.LocalPort] = f
+		}
+	}
+	var added []string
+	for _, pp := range p.Ports {
+		if f, ok := busy[pp.Local]; ok && f.Host == host && f.RemotePort == pp.Remote {
+			continue
+		}
+		f, err := s.mgr.Add(host, pp.Local, pp.Remote, p.TTL)
+		if err != nil {
+			for _, id := range added {
+				_ = s.mgr.Remove(id)
+			}
+			fail("шаблон " + p.Name + ": " + err.Error())
+			return
+		}
+		added = append(added, f.ID)
+	}
+	s.last.Set(host)
+
+	if back != "" {
+		http.Redirect(w, r, back, http.StatusSeeOther)
+		return
+	}
+	http.Redirect(w, r, "/?ok="+url.QueryEscape(p.Name+": поднято на "+host), http.StatusSeeOther)
 }
 
 func (s *Server) handleStop(w http.ResponseWriter, r *http.Request) {

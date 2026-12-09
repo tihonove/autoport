@@ -27,6 +27,8 @@ jobs:
 
       - run: go vet ./...
 
+      - run: go test ./...
+
   build:
     runs-on: ubuntu-latest
     strategy:

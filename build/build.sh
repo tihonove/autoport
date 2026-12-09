@@ -3,6 +3,7 @@
 #
 #   ./build/build.sh            собрать всё в ./bin
 #   ./build/build.sh vet        go vet
+#   ./build/build.sh test       go test
 #   ./build/build.sh fmt        gofmt -l (пусто = всё отформатировано)
 #   ./build/build.sh sh         шелл внутри образа
 set -euo pipefail
@@ -33,6 +34,7 @@ case "${1:-build}" in
     echo "готово: $REPO/bin/autoport"
     ;;
   vet) run go vet ./... ;;
+  test) run go test ./... ;;
   fmt) run gofmt -l . ;;
   sh)  docker run --rm -it --user "$(id -u):$(id -g)" -v "$REPO:/src" -w /src "$IMAGE" sh ;;
   *)   echo "не знаю команду: $1" >&2; exit 1 ;;
